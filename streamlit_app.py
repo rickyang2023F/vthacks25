@@ -47,6 +47,78 @@ def df_to_records_jsonsafe(df: pd.DataFrame):
         for k, v in list(r.items()):
             r[k] = _json_safe_value(v)
     return recs
+
+
+def _build_fallback_plan(df: pd.DataFrame, candidates: list[dict]) -> dict | None:
+    if not candidates:
+        return None
+
+    cand = candidates[0]
+    encodings = dict(cand.get("encodings") or {})
+    chart_type = cand["chart_type"]
+    spec_encoding = {}
+
+    if chart_type == "hist":
+        x = encodings.get("x")
+        if x and x in df.columns:
+            spec_encoding["x"] = {
+                "field": x,
+                "type": "quantitative",
+                "bin": {"maxbins": 30},
+            }
+            spec_encoding["y"] = {
+                "aggregate": "count",
+                "type": "quantitative",
+                "title": "Count",
+            }
+        spec_mark = "bar"
+    else:
+        x = encodings.get("x")
+        y = encodings.get("y")
+        if x and x in df.columns:
+            x_type = "temporal" if pd.api.types.is_datetime64_any_dtype(df[x]) else (
+                "quantitative" if pd.api.types.is_numeric_dtype(df[x]) else "nominal"
+            )
+            spec_encoding["x"] = {"field": x, "type": x_type}
+        if y and y in df.columns:
+            spec_encoding["y"] = {
+                "field": y,
+                "type": "quantitative",
+            }
+        color = encodings.get("color")
+        if color and color in df.columns:
+            spec_encoding["color"] = {"field": color, "type": "nominal"}
+
+        aggregate = encodings.get("aggregate") or {}
+        y_aggregate = aggregate.get("y")
+        if y_aggregate and "y" in spec_encoding:
+            spec_encoding["y"]["aggregate"] = y_aggregate
+        spec_mark = chart_type
+
+    spec = {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "mark": spec_mark,
+        "encoding": spec_encoding,
+        "data": {"name": "data"},
+    }
+    return {
+        "chart_type": chart_type,
+        "encodings": encodings,
+        "vegalite_spec": spec,
+        "rationale": "Fallback heuristic: selected the first viable candidate based on detected types.",
+    }
+
+
+def _resolve_visualization_plan(
+    gemini_plan: dict | None,
+    df: pd.DataFrame,
+    candidates: list[dict],
+) -> dict | None:
+    if gemini_plan is not None:
+        return gemini_plan
+    return _build_fallback_plan(df, candidates)
+
+
 if run_btn:
     df = None
     try:
@@ -80,41 +152,15 @@ if run_btn:
             except Exception as e:
                 st.info(f"Gemini fallback (reason: {e})")
 
+        plan = _resolve_visualization_plan(plan, df, candidates)
         if plan is None:
-            if not candidates:
-                st.error("No viable candidates found.")
-                st.stop()
-            cand = candidates[0]
-            enc = cand["encodings"]
-            spec = {
-                "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-                "mark": cand["chart_type"],
-                "encoding": {},
-                "data": {"name": "data"},
-            }
-            if enc.get("x"):
-                x_type = "temporal" if pd.api.types.is_datetime64_any_dtype(df[enc["x"]]) else "nominal"
-                spec["encoding"]["x"] = {"field": enc["x"], "type": x_type}
-            if enc.get("y"):
-                spec["encoding"]["y"] = {"field": enc["y"], "type": "quantitative"}
-            if enc.get("color"):
-                spec["encoding"]["color"] = {"field": enc["color"], "type": "nominal"}
-            plan = {
-                "chart_type": cand["chart_type"],
-                "encodings": enc,
-                "vegalite_spec": spec,
-                "rationale": "Fallback heuristic: selected first viable candidate based on detected types.",
-            }
+            st.error("No viable candidates found.")
+            st.stop()
 
-        plan = {
-            "chart_type": cand["chart_type"],
-            "encodings": enc,
-            "vegalite_spec": spec,
-            "rationale": "Fallback heuristic: selected first viable candidate based on detected types.",
-        }
-        plan, notices = audit_and_fix(plan, df)
+        plan, transformed_df, notices = audit_and_fix(plan, df)
         spec = plan["vegalite_spec"].copy()
-        spec["data"] = {"values": df.to_dict(orient="records")}
+        spec["encoding"] = plan["vegalite_spec"].get("encoding", {}).copy()
+        spec["data"] = {"values": df_to_records_jsonsafe(transformed_df)}
         
         st.subheader("Chart ")
         chart = render_vegalite(spec)
